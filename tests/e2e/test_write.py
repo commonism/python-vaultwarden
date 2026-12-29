@@ -29,13 +29,11 @@ from vaultwarden.models.bitwarden import (
     UriMatchDetection,
 )
 
+from . import ssl_context
+
 
 @pytest.fixture
 def test_account():
-    from . import env_from_ci
-
-    env_from_ci()
-
     # Get Bitwarden credentials from environment variables
     url = os.environ.get("BITWARDEN_URL", None)
     email = os.environ.get("BITWARDEN_EMAIL", None)
@@ -54,6 +52,7 @@ def test_account():
         client_id,
         client_secret,
         device_id,
+        verify=ssl_context(),
     )
 
     c.sync()
@@ -65,7 +64,10 @@ def test_account():
 def admin(test_account):
     admin_secret_token = os.environ.get("VAULTWARDEN_ADMIN_TOKEN", None)
     c = VaultwardenAdminClient(
-        test_account.url, admin_secret_token, preload_users=False
+        test_account.url,
+        admin_secret_token,
+        preload_users=False,
+        verify=ssl_context(),
     )
     yield c
     c.close()

@@ -1,12 +1,20 @@
-def env_from_ci():
-    import os
-    from pathlib import Path
+import os
+from pathlib import Path
+import ssl
 
-    if os.environ.get("BITWARDEN_URL", None) is not None:
-        return
+from dotenv import load_dotenv
+import tomllib
 
-    import yaml
+TESTS = Path(__file__).parents[1]
 
-    obj = yaml.safe_load(Path(".github/workflows/ci.yml").read_text())
-    for k, v in obj["jobs"]["test"]["steps"][-1]["env"].items():
-        os.environ[k] = v
+# shared with the vaultwarden container, the environment takes precedence
+load_dotenv(TESTS / "dotenv")
+
+
+def ssl_context() -> ssl.SSLContext:
+    tls = tomllib.loads(f"tls={os.environ['ROCKET_TLS']}")["tls"]
+    # /data in the container is a copy of the fixtures
+    path = Path(tls["certs"]).relative_to("/data")
+    return ssl.create_default_context(
+        cafile=TESTS / "fixtures" / "server" / path
+    )

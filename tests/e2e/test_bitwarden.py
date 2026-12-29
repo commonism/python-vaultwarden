@@ -11,9 +11,7 @@ from vaultwarden.models.bitwarden import (
     get_organization,
 )
 
-from . import env_from_ci
-
-env_from_ci()
+from . import ssl_context
 
 # Get Bitwarden credentials from environment variables
 url = os.environ.get("BITWARDEN_URL", None)
@@ -34,6 +32,7 @@ client_with_mail = BitwardenAPIClient(
     client_id,
     client_secret,
     device_id,
+    verify=ssl_context(),
 )
 
 client_without_mail = BitwardenAPIClient(
@@ -43,6 +42,7 @@ client_without_mail = BitwardenAPIClient(
     client_id,
     client_secret,
     device_id,
+    verify=ssl_context(),
 )
 
 
@@ -192,7 +192,7 @@ class BitwardenBaseTests:
             )
             self.bitwarden.create_item(
                 item, self.organization, collections=self.test_colls_ids
-            )
+            ).delete()
 
     def _test_create_own_login(self):
         from secrets import token_bytes

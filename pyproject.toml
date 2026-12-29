@@ -73,7 +73,8 @@ packages = [
 [tool.hatch.envs.test]
 dependencies = [
     "coverage",
-    "pytest"
+    "pytest",
+    "python-dotenv"
 ]
 
 [tool.hatch.envs.test.scripts]

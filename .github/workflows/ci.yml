@@ -27,21 +27,13 @@ jobs:
       - name: Run Vaultwarden server
         run: |
           temp_dir=$(mktemp -d)
+          mkdir -p tests/fixtures/server/ssl
+          openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1,DNS:localhost -keyout tests/fixtures/server/ssl/server.key -out tests/fixtures/server/ssl/server.crt
           cp -a ${{ github.workspace }}/tests/fixtures/server/* $temp_dir
           docker run -d --name vaultwarden -v $temp_dir:/data --env-file tests/dotenv --restart unless-stopped -p 443:443 vaultwarden/server:${{ matrix.vaultwarden-version }}
       - name: Run tests
         run: |
-          hatch run +py=${{ matrix.py || matrix.python-version }} test:with-coverage
-        env:
-          VAULTWARDEN_URL: "https://127.0.0.1:443"
-          VAULTWARDEN_ADMIN_TOKEN: "admin"
-          BITWARDEN_URL: "https://127.0.0.1:443"
-          BITWARDEN_EMAIL: "test-account@example.com"
-          BITWARDEN_PASSWORD: "test-account"
-          BITWARDEN_CLIENT_ID: "user.a8be340c-856b-481f-8183-2b7712995da2"
-          BITWARDEN_CLIENT_SECRET: "ag66paVUq4h7tBLbCbJOY5tJkQvUuT"
-          BITWARDEN_TEST_ORGANIZATION: "cda840d2-1de0-4f31-bd49-b30dacd7e8b0"
-          BITWARDEN_DEVICE_ID: "e54ba5f5-7d58-4830-8f2b-99194c70c14f"
+          hatch run +py=${{ matrix.py || matrix.python-version }} test:with-coverage || { docker logs vaultwarden; exit 1; }
 
   lint:
     runs-on: ubuntu-latest
