@@ -1,4 +1,5 @@
 from datetime import datetime
+import ssl
 import typing
 from typing import Literal
 import uuid
@@ -38,6 +39,7 @@ class BitwardenAPIClient:
         client_secret: str,
         device_id: UUID | str,
         timeout: int = 30,
+        verify: ssl.SSLContext | bool = True,
     ):
         # if one of the parameters is None, raise an exception
         if not all([url, password, client_id, client_secret, device_id]):
@@ -53,6 +55,7 @@ class BitwardenAPIClient:
             event_hooks={"response": [log_raise_for_status]},
             headers={"Bitwarden-Client-Version": "2024.1.0"},
             timeout=timeout,
+            verify=verify,
         )
         self._connect_token: ConnectToken | None = None
         self._sync: SyncData | None = None

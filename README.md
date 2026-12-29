@@ -55,6 +55,17 @@ client.enable(user.Id)
 client.set_user_enabled(user.Id, enabled=True)
 ```
 
+### Custom CA
+
+Both clients pass `verify` to httpx, e.g. to trust a self-signed certificate:
+
+```python
+import ssl
+
+ctx = ssl.create_default_context(cafile="server.crt")
+client = VaultwardenAdminClient(url="https://vaultwarden.example.com", admin_secret_token="admin_token", preload_users=True, verify=ctx)
+```
+
 ### Bitwarden client
 
 #### Login/… creation & lookup

@@ -1,5 +1,6 @@
 import http
 from http.cookiejar import Cookie
+import ssl
 from typing import Any, Literal
 from uuid import UUID
 
@@ -25,6 +26,7 @@ class VaultwardenAdminClient:
         admin_secret_token: str,
         preload_users: bool,
         timeout: int = 30,
+        verify: ssl.SSLContext | bool = True,
     ):
         # If url or admin_secret_token is None, raise an exception
         if not url or not admin_secret_token:
@@ -35,6 +37,7 @@ class VaultwardenAdminClient:
             base_url=f"{self.url}/admin/",
             event_hooks={"response": [log_raise_for_status]},
             timeout=timeout,
+            verify=verify,
         )
         self._users_index = {}
         self._users_alias = {}
