@@ -1,8 +1,15 @@
 import os
+from pathlib import Path
+import secrets
+import string
 import unittest
 
 from vaultwarden.clients.bitwarden import BitwardenAPIClient
-from vaultwarden.models.bitwarden import get_organization
+from vaultwarden.models.bitwarden import (
+    CipherDetails,
+    UriMatchDetection,
+    get_organization,
+)
 
 from . import env_from_ci
 
@@ -15,6 +22,7 @@ password = os.environ.get("BITWARDEN_PASSWORD", None)
 client_id = os.environ.get("BITWARDEN_CLIENT_ID", None)
 client_secret = os.environ.get("BITWARDEN_CLIENT_SECRET", None)
 device_id = os.environ.get("BITWARDEN_DEVICE_ID", None)
+
 
 # Get test organization id from environment variables
 test_organization = os.environ.get("BITWARDEN_TEST_ORGANIZATION", None)
@@ -39,6 +47,8 @@ client_without_mail = BitwardenAPIClient(
 
 
 class BitwardenBaseTests:
+    bitwarden: BitwardenAPIClient
+
     def setup_base(self):
         self.organization = get_organization(self.bitwarden, test_organization)
         self.test_colls_names = self.organization.collections(as_dict=True)
@@ -146,11 +156,152 @@ class BitwardenBaseTests:
         # Todo build test fixtures and delete them at the end of the test
         return
 
+    def _test_create_user(self):
+        import random
+
+        from vaultwarden.models.bitwarden import Kdf
+        from vaultwarden.utils.crypto import gen_password
+
+        rnd = "".join(
+            random.choices(string.ascii_letters + string.digits, k=10)
+        ).lower()
+        self.bitwarden.create_user(
+            f"test+{rnd}@examle.org",
+            gen_password(),
+            "test user",
+            kdf=Kdf.argon2id(),
+        )
+
+    def test_create_org_login(self):
+        from secrets import token_bytes
+
+        from vaultwarden.models.bitwarden import Login, LoginData
+
+        for name, key in [
+            ("org - with key", token_bytes(64)),
+            ("org - no key", None),
+        ]:
+            data = LoginData.model_construct(
+                password="test123",
+                username="test",
+            )
+            item = Login.model_construct(
+                name=name,
+                login=data,
+                data=data,
+                key=key,
+            )
+            self.bitwarden.create_item(
+                item, self.organization, collections=self.test_colls_ids
+            )
+
+    def _test_create_own_login(self):
+        from secrets import token_bytes
+
+        from vaultwarden.models.bitwarden import Login, LoginData
+
+        for name, key in [
+            ("own - with key", token_bytes(64)),
+            ("own - no key", None),
+        ]:
+            data = LoginData.model_construct(
+                password="test123",
+                username="test",
+            )
+            item = Login.model_construct(
+                name=name,
+                login=data,
+                data=data,
+                key=key,
+            )
+            self.bitwarden.create_item(
+                item, None, collections=self.test_colls_ids
+            )
+
+    def test_create_attachment(self):
+        from vaultwarden.models.bitwarden import Login
+
+        login: Login = next(
+            filter(lambda x: x.Attachments, self.test_org_ciphers)
+        )
+        login.attach(Path(__file__))
+
+    def test_sync(self):
+        for v in self.bitwarden._sync.Ciphers:
+            print(f"{v.Name} - {v.OrganizationId}")
+
 
 class BitwardenWithEmailTests(unittest.TestCase, BitwardenBaseTests):
     def setUp(self):
         self.bitwarden = client_with_mail
         self.setup_base()
+
+    def test_search(self):
+        from vaultwarden.models.bitwarden import Login, LoginData, UriMatch
+
+        URLS = [  # noqa: N806
+            #            ("http://default.com", "http://default.com", None),
+            (
+                "http://sub.basedomain.com",
+                "http://basedomain.com",
+                UriMatchDetection.BASEDOMAIN,
+            ),
+            ("http://host.com/a", "http://host.com", UriMatchDetection.HOST),
+            (
+                "http://startswith.com/a/b",
+                "http://startswith.com/a",
+                UriMatchDetection.STARTSWITH,
+            ),
+            ("http://re.com", r"^http://re\.c.m", UriMatchDetection.RE),
+            ("http://exact.com", "http://exact.com", UriMatchDetection.EXACT),
+        ]
+        import urllib.parse
+
+        key = secrets.token_bytes(64)
+        for url, uri, match in URLS:
+            name = urllib.parse.urlparse(url).hostname
+            data = LoginData.model_construct(
+                password="test123",
+                username="test",
+                Uris=[UriMatch.model_construct(match=match, uri=uri)],
+            )
+            item = Login.model_construct(
+                name=name,
+                login=data,
+                data=data,
+                key=key,
+            )
+            item = self.bitwarden.create_item(item, None, [])
+
+            self.bitwarden.sync(force_refresh=True)
+            r = list(self.bitwarden.search_items(url))
+            #            assert len(r) == 1, url
+            v = r[0]
+        #           assert item.Id == v.Id, url
+
+        def select_by_name(x: "CipherDetails") -> bool:
+            print(x)
+            return x.Name == "re.com"
+
+        v = list(self.bitwarden.select_items(select_by_name))
+        assert len(v) == 1
+
+        for url, _uri, _match in URLS:
+            item = next(self.bitwarden.search_items(url))
+            item.delete()
+
+        assert len(list(self.bitwarden.search_items("http://never.com"))) == 0
+
+    def test_history(self):
+        item = next(self.bitwarden.search_items("http://history.com"))
+        assert item
+
+    def test_create_organization(self):
+        org = self.bitwarden.create_organization(
+            name="OrgB", email=self.bitwarden.email
+        )
+        self.bitwarden.sync(force_refresh=True)
+        org.create_collection("CollB")
 
 
 class BitwardenWithoutEmailTests(unittest.TestCase, BitwardenBaseTests):

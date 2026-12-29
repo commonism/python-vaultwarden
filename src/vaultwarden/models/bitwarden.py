@@ -1,5 +1,10 @@
+import base64
 import datetime
 from enum import IntEnum
+from functools import cached_property
+import io
+from pathlib import Path
+from secrets import token_bytes
 import sys
 import typing
 from typing import (
@@ -22,6 +27,7 @@ from pydantic import (
     ModelWrapValidatorHandler,
     PrivateAttr,
     TypeAdapter,
+    computed_field,
     field_validator,
     model_serializer,
     model_validator,
@@ -45,7 +51,11 @@ from vaultwarden.models.exception_models import BitwardenError
 from vaultwarden.models.permissive_model import PermissiveBaseModel
 from vaultwarden.utils.crypto import (
     AsymmetricCipher,
+    BinarySymmetricCipher,
     SymmetricCipher,
+    make_master_key,
+    masterPasswordHash,
+    stretch_key,
 )
 
 if TYPE_CHECKING:
@@ -92,6 +102,7 @@ def val_set_key(
 def ser_set_key(
     slf: Any, handler: SerializerFunctionWrapHandler, info: SerializationInfo
 ) -> Any:
+    slf._reject_local_extra()
     key: bytes | None
     if (key := slf.Key) is not None:
         ctx: CryptoContext = cast(CryptoContext, info.context)
@@ -111,6 +122,7 @@ class ResplistBitwarden(PermissiveBaseModel, Generic[T]):
 
 class BitwardenBaseModel(PermissiveBaseModel):
     _bitwarden_client: Any = PrivateAttr(default=None)
+    _received_extra: frozenset[str] = PrivateAttr(default=frozenset())
 
     @model_validator(mode="wrap")
     @classmethod
@@ -123,7 +135,18 @@ class BitwardenBaseModel(PermissiveBaseModel):
         ctx: CryptoContext = cast(CryptoContext, info.context)
         v = handler(data)
         v._bitwarden_client = ctx.client
+        v._received_extra = frozenset(v.model_extra or ())
         return v
+
+    def _reject_local_extra(self) -> None:
+        # extra fields are not encrypted, only send back what we received
+        if extra := set(self.model_extra or ()) - self._received_extra:
+            raise ValueError(f"unknown fields {extra} would leak as plaintext")
+
+    @model_serializer(mode="wrap")
+    def ser_reject_extra(self, handler: SerializerFunctionWrapHandler) -> Any:
+        self._reject_local_extra()
+        return handler(self)
 
     @property
     def api_client(self) -> "BitwardenAPIClient":
@@ -147,6 +170,34 @@ class UriMatch(BitwardenBaseModel):
     uri: SecretString | None = None
     uriChecksum: SecretString | None = None
     response: str | None = None
+
+    def uri_match(self, name: str) -> bool:
+        import re
+        import urllib.parse
+
+        if self.uri is None:
+            return False
+        m = self.match if self.match is not None else UriMatchDetection.HOST
+        match m:
+            case UriMatchDetection.BASEDOMAIN:
+                url = urllib.parse.urlparse(name)
+                if url.hostname is None:
+                    return False
+                basename = ".".join(url.hostname.split(".")[1:])
+                hostname = urllib.parse.urlparse(self.uri).hostname
+                return hostname == basename
+            case UriMatchDetection.HOST:
+                url = urllib.parse.urlparse(self.uri)
+                hostname = urllib.parse.urlparse(name).hostname
+                return hostname == url.hostname
+            case UriMatchDetection.STARTSWITH:
+                return name.startswith(self.uri)
+            case UriMatchDetection.EXACT:
+                return name == self.uri
+            case UriMatchDetection.RE:
+                return re.match(self.uri, name) is not None
+            case UriMatchDetection.NEVER:
+                return False
 
 
 class XField(BitwardenBaseModel):
@@ -185,6 +236,15 @@ class Fido2Credential(BitwardenBaseModel):
     userName: SecretString | None = None
 
 
+class AttachmentRequest(BitwardenBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    Key: SecretBytes
+    fileName: SecretString
+    fileSize: int
+    adminRequest: bool | None = None
+
+
 class Attachment(BitwardenBaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -195,6 +255,10 @@ class Attachment(BitwardenBaseModel):
     size: int
     sizeName: str
     url: str
+
+    def download(self):
+        v = self._bitwarden_client._http_client.get(self.url)
+        return BinarySymmetricCipher.decode(v.content, self.Key)
 
 
 class _CipherBase(BitwardenBaseModel):
@@ -234,6 +298,8 @@ class _CipherBase(BitwardenBaseModel):
     BankAccount: None = None
     DriversLicense: None = None
     Passport: None = None
+
+    encryptedFor: UUID | None = None
 
     Data: str | None = None
 
@@ -310,6 +376,24 @@ class _CipherBase(BitwardenBaseModel):
             json={"collectionIds": dump},
         )
 
+    def collections(self) -> list["OrganizationCollection"]:
+        org: Organization | None = (
+            get_organization(self._bitwarden_client, self.OrganizationId)
+            if self.OrganizationId
+            else None
+        )
+        if org is None:
+            return []
+        cd: dict[UUID, OrganizationCollection] = {
+            o.Id: o
+            for o in cast(list[OrganizationCollection], org.collections())
+            if o.Id is not None
+        }
+        colls: list[OrganizationCollection] = [
+            cd[i] for i in self.CollectionIds
+        ]
+        return colls
+
     def delete(self) -> Any:
         return self.api_client.api_request("DELETE", f"api/ciphers/{self.Id}")
 
@@ -321,6 +405,52 @@ class _CipherBase(BitwardenBaseModel):
             f"api/ciphers/{self.Id}/collections",
             json={"collectionIds": dump},
         )
+
+    def attach(self, path: Path) -> None:
+        with path.open("rb") as f:
+            self._attach(path.name, f)
+
+    def _attach(self, name: str, file: io.IOBase):
+        "/api/ciphers/fc246fe5-9177-455b-b318-c00fab407dc8/attachment/v2"
+        key = token_bytes(64)
+        ed = BinarySymmetricCipher.encode(file.read(), key)
+        ar = AttachmentRequest.model_construct(
+            Key=key, fileName=name, fileSize=len(ed), adminRequest=True
+        )
+        if self.Key:
+            stack = [self.Key]
+        elif self.OrganizationId:
+            stack = [
+                get_organization(
+                    self._bitwarden_client, self.OrganizationId
+                ).key()
+            ]
+        else:
+            stack = [self._bitwarden_client._connect_token.Key]
+        ard = ar.model_dump(
+            mode="json",
+            context=CryptoContext(client=self._bitwarden_client, stack=stack),
+        )
+        v = self._bitwarden_client._api_request(
+            "POST", f"api/ciphers/{self.Id}/attachment/v2", json=ard
+        ).json()
+        self._bitwarden_client._api_request(
+            "POST",
+            "api" + v["url"],
+            files={
+                "data": (
+                    ard["fileName"],
+                    io.BytesIO(ed),
+                    "application/octet-stream",
+                )
+            },
+        )
+
+    def uri_match(self, name: str) -> bool:
+        return False
+
+    def save(self):
+        self._bitwarden_client.edit_item(self)
 
 
 class LoginData(BitwardenBaseModel):
@@ -336,11 +466,53 @@ class LoginData(BitwardenBaseModel):
     autofillOnPageLoad: bool | None = None
     totp: SecretString | None = None
 
+    def uri_match(self, name: str) -> bool:
+        if self.Uri and self.Uri == name:
+            return True
+
+        if self.Uris:
+            for um in self.Uris:
+                if um.uri_match(name):
+                    return True
+        return False
+
 
 class Login(_CipherBase):
     Type: Literal[CipherType.Login] = CipherType.Login
 
     Login: LoginData | None = None  # type: ignore
+
+    def uri_match(self, name: str) -> bool:
+        if self.Login:
+            return self.Login.uri_match(name)
+        return False
+
+    @property
+    def username(self) -> str | None:
+        assert self.Login
+        return self.Login.username
+
+    @username.setter
+    def username(self, value: str):
+        assert self.Login
+        self.Login.username = value
+
+    @property
+    def password(self) -> str | None:
+        assert self.Login and self.Login.password
+        return self.Login.password
+
+    @password.setter
+    def password(self, value: str):
+        assert self.Login and self.Login.password
+        # vaultwarden resets dates without timezone to 1970
+        now = datetime.datetime.now(datetime.timezone.utc)
+        hist = PasswordChange.model_construct(
+            lastUsedDate=now, password=self.Login.password
+        )
+        self.PasswordHistory = [hist, *(self.PasswordHistory or [])]
+        self.Login.passwordRevisionDate = now
+        self.Login.password = value
 
 
 class SecureNoteData(BitwardenBaseModel):
@@ -454,6 +626,8 @@ CipherDetails = Annotated[
     ],
     Field(discriminator="Type"),
 ]
+
+CipherDetail: TypeAdapter[CipherDetails] = TypeAdapter(CipherDetails)
 
 
 class CollectionAccess(BitwardenBaseModel):
@@ -1018,6 +1192,15 @@ class Organization(BitwardenBaseModel):
         else:
             raise BitwardenError(f"No Organizations `{self.Id}` found")
 
+    def delete(self) -> None:
+        self.api_client.api_request(
+            "DELETE",
+            f"api/organizations/{self.Id}",
+            json=dict(
+                masterPasswordHash=self._bitwarden_client.masterPasswordHash
+            ),
+        )
+
 
 def get_organization(
     bitwarden_client: "BitwardenAPIClient", organisation_id: UUID | str
@@ -1060,3 +1243,117 @@ class Kdf(PermissiveBaseModel):
             KdfIterations=6,
             KdfParallelism=4,
         )
+
+
+class KeysData(BitwardenBaseModel):
+    encryptedPrivateKey: str
+    publicKey: str
+
+
+class RegisterData(BitwardenBaseModel):
+    """
+    c.f. https://bitwarden.com/help/bitwarden-security-white-paper/
+    """
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    email: str
+    password: str = Field(exclude=True)
+
+    emailVerificationToken: str | None = None
+
+    name: str
+    Kdf: int
+    #    key: str
+
+    KdfIterations: int | None = None
+    KdfMemory: int | None = None
+    KdfParallelism: int | None = None
+
+    #    keys: KeysData | None = None
+
+    masterPasswordHint: str | None = None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def masterPasswordHash(self) -> str:  # noqa: N802
+        return masterPasswordHash(self._masterKey, self.password)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def key(self) -> str:
+        return SymmetricCipher.encode(self._rawKey, self._masterKey).decode()
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def keys(self) -> KeysData:
+        return KeysData.model_construct(
+            encryptedPrivateKey=SymmetricCipher.encode(
+                self._rawKeys.exportKey("DER", pkcs=8), self._rawKey
+            ).decode(),
+            publicKey=base64.b64encode(
+                self._rawKeys.publickey().exportKey("DER")
+            ).decode(),
+        )
+
+    @cached_property
+    def _masterKey(self) -> bytes:  # noqa: N802
+        return make_master_key(
+            self.password,
+            self.email,
+            Kdf.model_construct(
+                Kdf=self.Kdf,
+                KdfIterations=self.KdfIterations,
+                KdfMemory=self.KdfMemory,
+                KdfParallelism=self.KdfParallelism,
+            ),
+        )
+
+    @cached_property
+    def _stretchedKey(self) -> bytes:  # noqa: N802
+        return stretch_key(self._masterKey)
+
+    @cached_property
+    def _rawKey(self) -> bytes:  # noqa: N802
+        return token_bytes(64)
+
+    @cached_property
+    def _rawKeys(self) -> RSA.RsaKey:  # noqa: N802
+        return RSA.generate(2048)
+
+
+class OrgData(BitwardenBaseModel):
+    """
+    c.f. https://github.com/dani-garcia/vaultwarden/blob/d6a3d539ed13352085ca7dfa63c49017d86c419b/src/api/core/organizations.rs#L109-L119
+    """
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    BillingEmail: str
+    CollectionName: SecretString
+    Key: SecretOrganizationKey
+    Name: str
+    # Keys: KeysData
+    PlanType: int | str
+
+    @computed_field(alias="keys")  # type: ignore[prop-decorator]
+    @property
+    def Keys(self) -> KeysData:  # noqa: N802
+        return KeysData.model_construct(
+            encryptedPrivateKey=SymmetricCipher.encode(
+                self._rawKeys.exportKey("DER", pkcs=8), self.Key
+            ).decode(),
+            publicKey=base64.b64encode(
+                self._rawKeys.publickey().exportKey("DER")
+            ).decode(),
+        )
+
+    @cached_property
+    def _rawKeys(self) -> RSA.RsaKey:  # noqa: N802
+        return RSA.generate(2048)
+
+    @model_serializer(mode="wrap")
+    def ser_set_key(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> Any:
+        return ser_set_key(self, handler, info)
