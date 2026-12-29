@@ -721,10 +721,18 @@ class OrganizationCollection(BitwardenBaseModel):
                     }
                     for user_id in users
                 ]
+        # replaces the whole collection, send back everything but the users
+        path = f"api/organizations/{self.OrganizationId}/collections/{self.Id}"
+        details = self.api_client.api_request("GET", f"{path}/details").json()
         return self.api_client.api_request(
             "PUT",
-            f"api/organizations/{self.OrganizationId}/collections/{self.Id}/users",
-            json=users_payload,
+            path,
+            json={
+                "name": details["name"],
+                "externalId": details["externalId"],
+                "groups": details["groups"],
+                "users": users_payload,
+            },
         )
 
     # Delete collection

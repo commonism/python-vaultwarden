@@ -278,7 +278,7 @@ class BitwardenAPIClient:
             email=email,
             password=password,
             name=name,
-            emailVerificationToken=r.text,
+            emailVerificationToken=r.text.strip('"'),  # json or plain
             **kdf.model_dump(mode="json", by_alias=True),
         )
         data = rd.model_dump(
@@ -411,6 +411,7 @@ class BitwardenAPIClient:
 
     def edit_item(self, item: CipherDetails) -> "CipherDetails":
         item.RevisionDate = datetime.now()
+        item.encryptedFor = self.sync().Profile.Id
         return self._edit_item(item)
 
     def _edit_item(self, item: CipherDetails) -> "CipherDetails":
