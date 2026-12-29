@@ -84,7 +84,6 @@ data = LoginData.model_construct(
 item = Login.model_construct(
     name=f"{uri.username}@{uri.hostname}",
     login=data,
-    data=data,
     key=key,
 )
 

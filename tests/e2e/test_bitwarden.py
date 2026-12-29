@@ -188,7 +188,6 @@ class BitwardenBaseTests:
             item = Login.model_construct(
                 name=name,
                 login=data,
-                data=data,
                 key=key,
             )
             self.bitwarden.create_item(
@@ -211,7 +210,6 @@ class BitwardenBaseTests:
             item = Login.model_construct(
                 name=name,
                 login=data,
-                data=data,
                 key=key,
             )
             self.bitwarden.create_item(
@@ -268,7 +266,6 @@ class BitwardenWithEmailTests(unittest.TestCase, BitwardenBaseTests):
             item = Login.model_construct(
                 name=name,
                 login=data,
-                data=data,
                 key=key,
             )
             item = self.bitwarden.create_item(item, None, [])

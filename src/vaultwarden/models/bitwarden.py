@@ -301,7 +301,7 @@ class _CipherBase(BitwardenBaseModel):
 
     encryptedFor: UUID | None = None
 
-    Data: str | None = None
+    Data: Any = None  # object in vaultwarden 1.34, blob since 1.38
 
     @model_validator(mode="wrap")
     @classmethod
