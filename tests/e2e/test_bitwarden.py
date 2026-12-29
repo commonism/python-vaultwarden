@@ -4,6 +4,10 @@ import unittest
 from vaultwarden.clients.bitwarden import BitwardenAPIClient
 from vaultwarden.models.bitwarden import get_organization
 
+from . import env_from_ci
+
+env_from_ci()
+
 # Get Bitwarden credentials from environment variables
 url = os.environ.get("BITWARDEN_URL", None)
 email = os.environ.get("BITWARDEN_EMAIL", None)

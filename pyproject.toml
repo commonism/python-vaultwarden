@@ -68,10 +68,11 @@ packages = [
 [tool.hatch.envs.test]
 dependencies = [
     "coverage",
+    "pytest"
 ]
 
 [tool.hatch.envs.test.scripts]
-test = "coverage run --source=src/vaultwarden -m unittest discover -p 'test_*.py' tests --top-level-directory ."
+test = "coverage run --source=src/vaultwarden -m pytest tests"
 _coverage = ["test", "coverage xml", "coverage report --show-missing"]
 with-coverage = "test"
 [[tool.hatch.envs.test.matrix]]
