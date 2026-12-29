@@ -650,7 +650,7 @@ class OrganizationUserDetails(BitwardenBaseModel):
         )
         return (
             self.api_client.api_request(
-                "POST",
+                "PUT",
                 f"api/organizations/{self.OrganizationId}/users/{self.Id}",
                 json=pl,
             ),
@@ -683,7 +683,7 @@ class OrganizationUserDetails(BitwardenBaseModel):
             mode="json",
         )
         return self.api_client.api_request(
-            "POST",
+            "PUT",
             f"api/organizations/{self.OrganizationId}/users/{self.Id}",
             json=pl,
         )
@@ -699,7 +699,7 @@ class OrganizationUserDetails(BitwardenBaseModel):
             for coll in collections
         ]
         return self.api_client.api_request(
-            "POST",
+            "PUT",
             f"api/organizations/{self.OrganizationId}/users/{self.Id}",
             json=self.model_dump(
                 include={

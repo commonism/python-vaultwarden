@@ -231,6 +231,11 @@ class Folder(PermissiveBaseModel):
     revisionDate: datetime.datetime | None = None
 
 
+class UserDecryption(PermissiveBaseModel):
+    masterPasswordUnlock: Any
+    userKeyId: UUID | None = None
+
+
 class SyncData(PermissiveBaseModel):
     Profile: UserProfile
     Ciphers: list[CipherDetails]
@@ -239,6 +244,7 @@ class SyncData(PermissiveBaseModel):
     Folders: list[Folder]
     Policies: list[dict]
     Sends: list[dict]
+    userDecryption: UserDecryption | None = None
 
     @model_validator(mode="wrap")
     @classmethod
