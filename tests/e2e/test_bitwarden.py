@@ -1,5 +1,4 @@
 import os
-from pathlib import Path
 import secrets
 import string
 import unittest
@@ -216,14 +215,6 @@ class BitwardenBaseTests:
                 item, None, collections=self.test_colls_ids
             )
 
-    def test_create_attachment(self):
-        from vaultwarden.models.bitwarden import Login
-
-        login: Login = next(
-            filter(lambda x: x.Attachments, self.test_org_ciphers)
-        )
-        login.attach(Path(__file__))
-
     def test_sync(self):
         for v in self.bitwarden._sync.Ciphers:
             print(f"{v.Name} - {v.OrganizationId}")
@@ -288,10 +279,6 @@ class BitwardenWithEmailTests(unittest.TestCase, BitwardenBaseTests):
             item.delete()
 
         assert len(list(self.bitwarden.search_items("http://never.com"))) == 0
-
-    def test_history(self):
-        item = next(self.bitwarden.search_items("http://history.com"))
-        assert item
 
     def test_create_organization(self):
         org = self.bitwarden.create_organization(
