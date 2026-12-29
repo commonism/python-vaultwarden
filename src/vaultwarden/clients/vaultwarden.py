@@ -74,9 +74,10 @@ class VaultwardenAdminClient:
 
     def _load_users(self) -> None:
         resp = self._admin_request("GET", "users")
-        self._users = TypeAdapter(list[VaultwardenUser]).validate_json(
-            resp.text
+        adapter: TypeAdapter[list[VaultwardenUser]] = TypeAdapter(
+            list[VaultwardenUser]
         )
+        self._users = adapter.validate_json(resp.text)
         self._users_index = {u.Id: i for i, u in enumerate(self._users)}
         self._users_alias = {u.Email: u.Id for u in self._users}
 
