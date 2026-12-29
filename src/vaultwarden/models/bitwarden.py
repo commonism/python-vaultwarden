@@ -1,6 +1,7 @@
-import dataclasses
 import datetime
+from enum import IntEnum
 import sys
+import typing
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -13,32 +14,45 @@ from typing import (
 )
 from uuid import UUID
 
+from Crypto.PublicKey import RSA
 from pydantic import (
     AliasChoices,
+    ConfigDict,
     Field,
     ModelWrapValidatorHandler,
+    PrivateAttr,
     TypeAdapter,
-    WrapValidator,
     field_validator,
+    model_serializer,
     model_validator,
 )
 from pydantic_core.core_schema import (
-    FieldValidationInfo,
+    SerializationInfo,
+    SerializerFunctionWrapHandler,
     ValidationInfo,
-    ValidatorFunctionWrapHandler,
 )
-from typing_extensions import Self
 
-from vaultwarden.clients.bitwarden import BitwardenAPIClient
+from vaultwarden.models.crypto import (
+    CryptoContext,
+    RSAPublicKey,
+    SecretBytes,
+    SecretKey,
+    SecretOrganizationKey,
+    SecretString,
+)
 from vaultwarden.models.enum import CipherType, KdfType, OrganizationUserType
 from vaultwarden.models.exception_models import BitwardenError
 from vaultwarden.models.permissive_model import PermissiveBaseModel
-from vaultwarden.utils.crypto import decrypt, encrypt
+from vaultwarden.utils.crypto import (
+    AsymmetricCipher,
+    SymmetricCipher,
+)
 
 if TYPE_CHECKING:
-    import vaultwarden.clients.bitwarden
+    from vaultwarden.clients.bitwarden import BitwardenAPIClient
+    from vaultwarden.models.sync import ProfileOrganization
 
-if sys.version_info < (3, 12):
+if sys.version_info < (3, 11):
     from typing_extensions import Self
 else:
     from typing import Self
@@ -49,208 +63,227 @@ else:
 T = TypeVar("T", bound="BitwardenBaseModel")
 
 
+def val_set_key(
+    cls,
+    data: Any,
+    handler: ModelWrapValidatorHandler[Any],
+    info: ValidationInfo,
+) -> Any:
+    key: str
+    ctx: CryptoContext = cast(CryptoContext, info.context)
+    if (key := (data.get("key") or data.get("Key"))) is not None:
+        match int(key[0]):
+            case SymmetricCipher.TYPE:
+                assert isinstance(ctx.stack[-1], bytes)
+                v = SymmetricCipher.decode(key, ctx.stack[-1])
+            case AsymmetricCipher.TYPE:
+                assert isinstance(ctx.stack[-1], RSA.RsaKey)
+                v = AsymmetricCipher.decode(key, ctx.stack[-1])
+        ctx.push(v)
+
+    r = handler(data)
+
+    if key is not None:
+        ctx.pop()
+
+    return r
+
+
+def ser_set_key(
+    slf: Any, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+) -> Any:
+    key: bytes | None
+    if (key := slf.Key) is not None:
+        ctx: CryptoContext = cast(CryptoContext, info.context)
+        ctx.push(key)
+
+    v = handler(slf)
+
+    if key is not None:
+        ctx.pop()
+
+    return v
+
+
 class ResplistBitwarden(PermissiveBaseModel, Generic[T]):
     Data: list[T]
 
 
 class BitwardenBaseModel(PermissiveBaseModel):
-    bitwarden_client: BitwardenAPIClient | None = Field(
-        default=None, validate_default=True, exclude=True
-    )
+    _bitwarden_client: Any = PrivateAttr(default=None)
 
-    @field_validator("bitwarden_client")
+    @model_validator(mode="wrap")
     @classmethod
-    def set_client(cls, v, info: FieldValidationInfo):
-        if v is None and info.context is not None:
-            return info.context.get("client")
+    def val_set_client(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Self],
+        info: ValidationInfo,
+    ) -> Self:
+        ctx: CryptoContext = cast(CryptoContext, info.context)
+        v = handler(data)
+        v._bitwarden_client = ctx.client
         return v
 
     @property
-    def api_client(self) -> BitwardenAPIClient:
-        assert self.bitwarden_client is not None
-        return self.bitwarden_client
+    def api_client(self) -> "BitwardenAPIClient":
+        assert self._bitwarden_client is not None
+        return self._bitwarden_client
 
 
-def decode_bytes(
-    value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
-) -> bytes:
-    context: dict = cast("dict", info.context)
-    keys: list[bytes] = cast("list[bytes]", context.get("cctx"))
-    for key in keys[::-1]:
-        try:
-            return decrypt(handler(value), key)
-        except Exception:
-            continue
-    raise ValueError("No key found")
-
-
-def decode_string(
-    value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
-) -> str:
-    return decode_bytes(value, handler, info=info).decode("utf-8")
+class UriMatchDetection(IntEnum):
+    BASEDOMAIN = 0
+    HOST = 1
+    STARTSWITH = 2
+    EXACT = 3
+    RE = 4
+    NEVER = 5
 
 
 class UriMatch(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
-    match: int | None = None
-    uri: Annotated[str, WrapValidator(decode_string)] | None = None
-    uriChecksum: Annotated[str, WrapValidator(decode_string)] | None = None
+    match: UriMatchDetection | None = None
+    uri: SecretString | None = None
+    uriChecksum: SecretString | None = None
     response: str | None = None
 
 
 class XField(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
-    name: Annotated[str, WrapValidator(decode_string)] | None = None
-    response: Annotated[str, WrapValidator(decode_string)] | None = None
+    name: SecretString | None = None
+    response: SecretString | None = None
     type: int
-    value: Annotated[str, WrapValidator(decode_string)] | None = None
+    value: SecretString | None = None
     linkedId: str | None = None
 
 
-class CipherLogin(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
-
-    name: Annotated[str, WrapValidator(decode_string)] | None = None
-    autofillOnPageLoad: bool | None = None
-    password: Annotated[str, WrapValidator(decode_string)] | None = None
-    passwordRevisionDate: datetime.datetime | None = None
-    totp: str | None = None
-    uri: Annotated[str, WrapValidator(decode_string)] | None = None
-    uris: list[UriMatch] | None = None
-    username: Annotated[str, WrapValidator(decode_string)] | None = None
-    notes: Annotated[str, WrapValidator(decode_string)] | None = None
-
-
 class PasswordChange(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
     lastUsedDate: datetime.datetime
-    password: str
+    password: SecretString
 
 
 class Fido2Credential(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
-    counter: Annotated[str, WrapValidator(decode_string)] | None = None
+    counter: SecretString | None = None
     creationDate: datetime.datetime | None = None
-    credentialId: Annotated[str, WrapValidator(decode_string)] | None = None
-    discoverable: Annotated[str, WrapValidator(decode_string)] | None = None
-    keyAlgorithm: Annotated[str, WrapValidator(decode_string)] | None = None
-    keyCurve: Annotated[str, WrapValidator(decode_string)] | None = None
-    keyType: Annotated[str, WrapValidator(decode_string)] | None = None
-    keyValue: Annotated[str, WrapValidator(decode_string)] | None = None
+    credentialId: SecretString | None = None
+    discoverable: SecretString | None = None
+    keyAlgorithm: SecretString | None = None
+    keyCurve: SecretString | None = None
+    keyType: SecretString | None = None
+    keyValue: SecretString | None = None
     response: str | None = None
-    rpId: Annotated[str, WrapValidator(decode_string)] | None = None
-    rpName: Annotated[str, WrapValidator(decode_string)] | None = None
-    userDisplayName: Annotated[str, WrapValidator(decode_string)] | None = None
-    userHandle: Annotated[str, WrapValidator(decode_string)] | None = None
-    userName: Annotated[str, WrapValidator(decode_string)] | None = None
-
-
-class LoginData(CipherLogin):
-    class Config:
-        extra = "forbid"
-
-    fields: list[XField] | None = None
-    passwordHistory: list[PasswordChange] | None = None
-    response: str | None = None
-    fido2Credentials: list[Fido2Credential] | None = None
-
-
-class SecureNoteData(CipherLogin):
-    class Config:
-        extra = "forbid"
-
-    fields: list[XField]
-    passwordHistory: list[PasswordChange]
-    response: str | None = None
-    type: int | None = None
-
-
-class SecureNoteProperty(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
-
-    name: Annotated[str, WrapValidator(decode_string)] | None = None
-    notes: Annotated[str, WrapValidator(decode_string)] | None = None
-    fields: list[XField] | None = None
-    passwordHistory: list[PasswordChange] | None = None
-    response: Annotated[str, WrapValidator(decode_string)] | None = None
-    type: int
+    rpId: SecretString | None = None
+    rpName: SecretString | None = None
+    userDisplayName: SecretString | None = None
+    userHandle: SecretString | None = None
+    userName: SecretString | None = None
 
 
 class Attachment(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
-    fileName: Annotated[str, WrapValidator(decode_string)] | None = None
+    Key: SecretBytes
+    fileName: SecretString | None = None
     id: str
-    key: str | None = (
-        None  # Annotated[str, WrapValidator(decodeBytes)]|None = None
-    )
-    object: str
+    Object: str
     size: int
     sizeName: str
     url: str
 
 
 class _CipherBase(BitwardenBaseModel):
-    class Config:
-        extra = "forbid"
+    model_config = ConfigDict(extra="forbid")
 
     Id: UUID | None = None
     OrganizationId: UUID | None = Field(None, validate_default=True)
     Type: CipherType
-    Name: Annotated[str, WrapValidator(decode_string)]
+    Name: SecretString
     CollectionIds: list[UUID]
-    key: str | None = None
+    Key: SecretKey | None = None
 
-    organizationUseTotp: bool | None = None
-    creationDate: datetime.datetime | None = None
-    deletedDate: datetime.datetime | None = None
-    fields: list[XField] | None = None
+    OrganizationUseTotp: bool | None = None
+    CreationDate: datetime.datetime | None = None
+    DeletedDate: datetime.datetime | None = None
+    Fields: list[XField] | None = None
 
-    notes: Annotated[str, WrapValidator(decode_string)] | None = None
-    reprompt: int
-    revisionDate: str
-    sshKey: str | None
-    passwordHistory: list[PasswordChange]
-    object: str | None = None
-    attachments: list[Attachment] | None = None
+    Notes: SecretString | None = None
+    Reprompt: int | None = None
+    ArchivedDate: datetime.datetime | None = None
+    RevisionDate: datetime.datetime | None = None
+    Object: str | None = None
+    Attachments: list[Attachment] | None = None
+
+    Edit: bool | None = None
+    Favorite: bool | None = None
+    FolderId: UUID | None = None
+    Permissions: Any | None = None
+    PasswordHistory: list[PasswordChange] | None = None
+    ViewPassword: bool | None = None
+
+    Login: None = None
+    SecureNote: None = None
+    Card: None = None
+    Identity: None = None
+    sshKey: None = None
+    BankAccount: None = None
+    DriversLicense: None = None
+    Passport: None = None
+
+    Data: str | None = None
 
     @model_validator(mode="wrap")
     @classmethod
-    def set_key(
+    def val_set_key(
         cls,
         data: Any,
         handler: ModelWrapValidatorHandler[Self],
         info: ValidationInfo,
     ) -> Self:
-        if (key := data.get("key")) is not None:
-            context = cast("dict", info.context)
-            cctx = cast("list[bytes]", context.get("cctx"))
+        assert isinstance(info.context, CryptoContext)
 
-            cctx.append(decrypt(key, cctx[0]))
+        ctx: CryptoContext = cast(CryptoContext, info.context)
 
-        v = handler(data)
+        assert ctx.client._sync and ctx.client._sync.Profile
 
-        if key is not None:
-            cctx.pop()
+        if (
+            o := data.get("organizationId") or data.get("OrganizationId")
+        ) is not None:
+            oid = UUID(o)
+            org: typing.Optional["ProfileOrganization"] = None
+            for org in ctx.client._sync.Profile.Organizations:
+                if oid == org.Id:
+                    assert org.Key
+                    ctx.push(org.Key)
+                    break
+            else:
+                raise ValueError(f"No organization found {oid}")
+        else:
+            assert ctx.client._connect_token
+            ctx.push(ctx.client._connect_token.Key)
+        r = val_set_key(cls, data, handler, info)
 
-        return v
+        ctx.pop()
+
+        return r
+
+    @model_serializer(mode="wrap")
+    def ser_set_key(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> Any:
+        return ser_set_key(self, handler, info)
 
     @field_validator("OrganizationId")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
     def add_collections(self, collections: list[UUID]):
@@ -277,7 +310,7 @@ class _CipherBase(BitwardenBaseModel):
             json={"collectionIds": dump},
         )
 
-    def delete(self):
+    def delete(self) -> Any:
         return self.api_client.api_request("DELETE", f"api/ciphers/{self.Id}")
 
     def update_collection(self, collections: list[UUID]):
@@ -290,52 +323,136 @@ class _CipherBase(BitwardenBaseModel):
         )
 
 
+class LoginData(BitwardenBaseModel):
+    username: SecretString | None = None
+    password: SecretString | None = None
+    passwordRevisionDate: datetime.datetime | None = None
+    Uri: SecretString | None = None
+    Uris: list[UriMatch] | None = None
+    PasswordHistory: list[PasswordChange] | None = None
+    response: str | None = None
+    fido2Credentials: list[Fido2Credential] | None = None
+
+    autofillOnPageLoad: bool | None = None
+    totp: SecretString | None = None
+
+
 class Login(_CipherBase):
-    Type: Literal[CipherType.Login]
+    Type: Literal[CipherType.Login] = CipherType.Login
 
-    login: LoginData | None = None
-    secureNote: None = None
-    card: None = None
-    identity: None = None
+    Login: LoginData | None = None  # type: ignore
 
-    data: LoginData | None = None
+
+class SecureNoteData(BitwardenBaseModel):
+    Fields: list[XField] | None = None
+
+    Notes: SecretString | None = None
+
+    response: str | None = None
+    type: int | None = None
 
 
 class SecureNote(_CipherBase):
-    Type: Literal[CipherType.SecureNote]
+    Type: Literal[CipherType.SecureNote] = CipherType.SecureNote
+    SecureNote: SecureNoteData | None = None  # type: ignore
 
-    login: None = None
-    secureNote: SecureNoteProperty | None = None
-    card: None = None
-    identity: None = None
 
-    data: SecureNoteData | None = None
+class CardData(BitwardenBaseModel):
+    Fields: list[XField] | None = None
+
+    cardholderName: SecretString | None = None
+    brand: SecretString | None = None
+    code: SecretString | None = None
+    expMonth: SecretString | None = None
+    expYear: SecretString | None = None
+    number: SecretString | None = None
 
 
 class Card(_CipherBase):
-    Type: Literal[CipherType.Card]
+    Type: Literal[CipherType.Card] = CipherType.Card
+    Card: CardData | None = None  # type: ignore
 
-    login: None = None
-    card: None = None
-    secureNote: None = None
-    identity: None = None
 
-    data: None = None
+class IdentityData(BitwardenBaseModel):
+    Fields: list[XField] | None = None
+
+    title: SecretString | None = None
+    firstName: SecretString | None = None
+    middleName: SecretString | None = None
+    lastName: SecretString | None = None
+    username: SecretString | None = None
+    company: SecretString | None = None
+
+    ssn: SecretString | None = None
+    passportNumber: SecretString | None = None
+    licenseNumber: SecretString | None = None
+
+    email: SecretString | None = None
+    phone: SecretString | None = None
+    address1: SecretString | None = None
+    address2: SecretString | None = None
+    address3: SecretString | None = None
+    city: SecretString | None = None
+    state: SecretString | None = None
+    postalCode: SecretString | None = None
+    country: SecretString | None = None
 
 
 class Identity(_CipherBase):
-    Type: Literal[CipherType.Identity]
+    Type: Literal[CipherType.Identity] = CipherType.Identity
+    Identity: IdentityData = None  # type: ignore
 
-    login: None = None
-    secureNote: None = None
-    card: None = None
-    identity: None = None
 
-    data: None = None
+class SSHKeyData(BitwardenBaseModel):
+    keyFingerprint: SecretString | None = None
+    privateKey: SecretString | None = None
+    publicKey: SecretString | None = None
+
+
+class SSHKey(_CipherBase):
+    Type: Literal[CipherType.SSHKey] = CipherType.SSHKey
+    sshKey: SSHKeyData = None  # type: ignore
+
+
+class BankAccountData(BitwardenBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class BankAccount(_CipherBase):
+    Type: Literal[CipherType.BankAccount] = CipherType.BankAccount
+    BankAccount: BankAccountData = None  # type: ignore
+
+
+class DriversLicenseData(BitwardenBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class DriversLicense(_CipherBase):
+    Type: Literal[CipherType.DriversLicense] = CipherType.DriversLicense
+    DriversLicense: DriversLicenseData = None  # type: ignore
+
+
+class PassportData(BitwardenBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Passport(_CipherBase):
+    Type: Literal[CipherType.Passport] = CipherType.Passport
+    Passport: PassportData = None  # type: ignore
 
 
 CipherDetails = Annotated[
-    Union[Login, SecureNote, Card, Identity], Field(discriminator="Type")
+    Union[
+        Login,
+        SecureNote,
+        Card,
+        Identity,
+        SSHKey,
+        BankAccount,
+        DriversLicense,
+        Passport,
+    ],
+    Field(discriminator="Type"),
 ]
 
 
@@ -355,9 +472,10 @@ class CollectionUser(CollectionAccess):
 
     @field_validator("CollectionId")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
 
@@ -371,23 +489,25 @@ class UserCollection(CollectionAccess):
 
     @field_validator("UserId")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
 
 class OrganizationCollection(BitwardenBaseModel):
     Id: UUID | None = None
     OrganizationId: UUID | None = Field(None, validate_default=True)
-    Name: str
+    Name: SecretString
     ExternalId: str | None = None
 
     @field_validator("OrganizationId")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
     def users(self) -> list[CollectionUser]:
@@ -398,7 +518,7 @@ class OrganizationCollection(BitwardenBaseModel):
         )
         return TypeAdapter(list[CollectionUser]).validate_json(
             resp.text,
-            context={"parent_id": self.Id, "client": self.api_client},
+            context=CryptoContext(client=self.api_client, parent_id=self.Id),
         )
 
     def set_users(
@@ -413,9 +533,7 @@ class OrganizationCollection(BitwardenBaseModel):
             if isinstance(users[0], CollectionUser):
                 users = cast("list[CollectionUser]", users)
                 users_payload = [
-                    user.model_dump(
-                        exclude={"CollectionId"}, by_alias=True, mode="json"
-                    )
+                    user.model_dump(exclude={"CollectionId"}, mode="json")
                     for user in users
                 ]
             else:
@@ -443,6 +561,38 @@ class OrganizationCollection(BitwardenBaseModel):
         )
 
 
+class UserPublicKey(BitwardenBaseModel):
+    """
+    c.f. https://github.com/dani-garcia/vaultwarden/blob/d6a3d539ed13352085ca7dfa63c49017d86c419b/src/api/core/accounts.rs#L471
+
+    """
+
+    userId: UUID
+    publicKey: RSAPublicKey
+    object: Literal["userKey"]
+
+
+class ConfirmData(BitwardenBaseModel):
+    Id: UUID | None = None
+    Key: SecretOrganizationKey | None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def val_set_key(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler[Self],
+        info: ValidationInfo,
+    ) -> Self:
+        return val_set_key(cls, data, handler, info)
+
+    @model_serializer(mode="wrap")
+    def ser_set_key(
+        self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
+    ) -> Any:
+        return ser_set_key(self, handler, info)
+
+
 class OrganizationUserDetails(BitwardenBaseModel):
     Id: UUID | None = None
     Email: str
@@ -460,9 +610,10 @@ class OrganizationUserDetails(BitwardenBaseModel):
 
     @field_validator("OrganizationId")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
     def add_collections(self, collections: list[UUID]):
@@ -470,14 +621,14 @@ class OrganizationUserDetails(BitwardenBaseModel):
         for collection in collections:
             if collection in _current_collections:
                 continue
-            user = UserCollection(
+            user = UserCollection.model_construct(
                 CollectionId=collection,
                 UserId=self.Id,
                 ReadOnly=False,
                 HidePasswords=False,
                 Manage=False,
             )
-            user.bitwarden_client = self.api_client
+            user._bitwarden_client = self.api_client
             self.Collections.append(user)
         pl = self.model_dump(
             include={
@@ -495,7 +646,6 @@ class OrganizationUserDetails(BitwardenBaseModel):
             exclude={
                 "Permissions": self.Permissions is None,
             },
-            by_alias=True,
             mode="json",
         )
         return (
@@ -530,7 +680,6 @@ class OrganizationUserDetails(BitwardenBaseModel):
             exclude={
                 "Permissions": self.Permissions is None,
             },
-            by_alias=True,
             mode="json",
         )
         return self.api_client.api_request(
@@ -541,7 +690,7 @@ class OrganizationUserDetails(BitwardenBaseModel):
 
     def update_collection(self, collections: list[UUID]):
         self.Collections = [
-            UserCollection(
+            UserCollection.model_construct(
                 UserId=self.Id,
                 CollectionId=coll,
                 ReadOnly=False,
@@ -568,10 +717,21 @@ class OrganizationUserDetails(BitwardenBaseModel):
                 exclude={
                     "Permissions": self.Permissions is None,
                 },
-                by_alias=True,
                 mode="json",
             ),
         )
+
+    def publicKey(self) -> RSA.RsaKey:  # noqa: N802
+        """
+        c.f. https://github.com/dani-garcia/vaultwarden/blob/d6a3d539ed13352085ca7dfa63c49017d86c419b/src/api/core/accounts.rs#L471
+        :return:
+        """
+        resp = self.api_client.api_request(
+            "GET", f"api/users/{self.UserId}/public-key"
+        )
+        return UserPublicKey.model_validate_json(
+            resp.text, context=CryptoContext(client=self.api_client)
+        ).publicKey
 
     def delete(self):
         return self.api_client.api_request(
@@ -596,9 +756,10 @@ class Organization(BitwardenBaseModel):
 
     @field_validator("Id")
     @classmethod
-    def set_id(cls, v, info: FieldValidationInfo):
+    def set_id(cls, v, info: ValidationInfo):
         if v is None and info.context is not None:
-            return info.context.get("parent_id")
+            ctx: CryptoContext = cast(CryptoContext, info.context)
+            return ctx.parent_id
         return v
 
     def rename(self, new_name: str):
@@ -638,7 +799,6 @@ class Organization(BitwardenBaseModel):
                     ex: dict[str, Literal[True]] = {"UserId": True}
                     collections_payload.append(
                         coll.model_dump(
-                            by_alias=True,
                             mode="json",
                             exclude=ex,
                         )
@@ -674,6 +834,27 @@ class Organization(BitwardenBaseModel):
         self._users = self._get_users()
         return resp
 
+    def confirm(self, user: OrganizationUserDetails):
+        """
+        c.f. https://github.com/dani-garcia/vaultwarden/blob/d6a3d539ed13352085ca7dfa63c49017d86c419b/src/api/core/organizations.rs#L1382
+        :param new_user:
+        :return:
+        """
+
+        publicKey = user.publicKey()  # noqa: N806
+
+        confirm = ConfirmData.model_construct(Key=self.key())
+        payload = confirm.model_dump(
+            mode="json",
+            context=CryptoContext(client=self.api_client, stack=[publicKey]),
+        )
+        resp = self.api_client.api_request(
+            "POST",
+            f"api/organizations/{self.Id}/users/{user.Id}/confirm",
+            json=payload,
+        )
+        return resp
+
     def _get_users(self) -> list[OrganizationUserDetails]:
         resp = self.api_client.api_request(
             "GET",
@@ -684,10 +865,9 @@ class Organization(BitwardenBaseModel):
             ResplistBitwarden[OrganizationUserDetails]
             .model_validate_json(
                 resp.text,
-                context={
-                    "parent_id": self.Id,
-                    "client": self.api_client,
-                },
+                context=CryptoContext(
+                    client=self.api_client, parent_id=self.Id
+                ),
             )
             .Data
         )
@@ -720,7 +900,7 @@ class Organization(BitwardenBaseModel):
         )
         return OrganizationUserDetails.model_validate_json(
             resp.text,
-            context={"parent_id": self.Id, "client": self.api_client},
+            context=CryptoContext(client=self.api_client, parent_id=self.Id),
         )
 
     def user_search(
@@ -740,17 +920,16 @@ class Organization(BitwardenBaseModel):
         )
         res = ResplistBitwarden[OrganizationCollection].model_validate_json(
             resp.text,
-            context={"parent_id": self.Id, "client": self.api_client},
+            context=CryptoContext(
+                client=self.api_client, parent_id=self.Id, stack=[self.key()]
+            ),
         )
-        org_key = self.key()
-        # map each collection name to the decrypted name
-        for collection in res.Data:
-            collection.Name = decrypt(collection.Name, org_key).decode("utf-8")
         return res.Data
 
+    # FIXME typing
     def collections(
         self, force_refresh: bool = False, as_dict: bool = False
-    ) -> list[OrganizationCollection] | dict[str, OrganizationCollection]:
+    ) -> dict[str, OrganizationCollection] | list[OrganizationCollection]:
         if self._collections is None or force_refresh:
             self._collections = self._get_collections()
         if as_dict:
@@ -760,7 +939,9 @@ class Organization(BitwardenBaseModel):
     def create_collection(self, name: str) -> OrganizationCollection:
         org_key = self.key()
         data = {
-            "name": encrypt(2, name, self.key()),
+            "name": SymmetricCipher.encode(
+                name.encode("utf-8"), org_key
+            ).decode("utf-8"),
             "groups": [],
             "users": [],
         }
@@ -769,9 +950,10 @@ class Organization(BitwardenBaseModel):
         )
         res = OrganizationCollection.model_validate_json(
             resp.text,
-            context={"parent_id": self.Id, "client": self.api_client},
+            context=CryptoContext(
+                client=self.api_client, parent_id=self.Id, stack=[org_key]
+            ),
         )
-        res.Name = decrypt(res.Name, org_key).decode("utf-8")
         if self._collections is not None:
             self._collections.append(res)
         else:
@@ -801,14 +983,9 @@ class Organization(BitwardenBaseModel):
             "api/ciphers/organization-details",
             params={"organizationId": self.Id},
         )
-        org_key = self.key()
         res = ResplistBitwarden[CipherDetails].model_validate_json(
             resp.text,
-            context={
-                "parent_id": self.Id,
-                "client": self.api_client,
-                "cctx": [org_key],  # crypto context
-            },
+            context=CryptoContext(client=self.api_client, parent_id=self.Id),
         )
         return res.Data
 
@@ -831,42 +1008,55 @@ class Organization(BitwardenBaseModel):
             ]
         return self._ciphers
 
-    def key(self):
-        sync = self.api_client.sync()
-        for org in sync.Profile.Organizations:
-            if org.Id == self.Id:
-                break
+    def key(self) -> bytes:
+        for force_refresh in [False, True]:
+            sync = self.api_client.sync(force_refresh=force_refresh)
+            for org in sync.Profile.Organizations:
+                if org.Id == self.Id:
+                    assert org and org.Key
+                    return org.Key
         else:
             raise BitwardenError(f"No Organizations `{self.Id}` found")
-        return decrypt(org.Key, self.api_client.connect_token.orgs_key)
 
 
 def get_organization(
-    bitwarden_client, organisation_id: UUID | str
+    bitwarden_client: "BitwardenAPIClient", organisation_id: UUID | str
 ) -> Organization:
+    oid = (
+        UUID(organisation_id)
+        if isinstance(organisation_id, str)
+        else organisation_id
+    )
+
+    if bitwarden_client._sync is not None:
+        for org in bitwarden_client._sync.Profile.Organizations:
+            if org.Id == oid:
+                r = Organization.model_construct(
+                    Id=org.Id, Name=org.Name, BillingEmail="", Object=""
+                )
+                r._bitwarden_client = bitwarden_client
+                return r
+
     resp = bitwarden_client.api_request(
         "GET", f"api/organizations/{organisation_id}"
     )
     return Organization.model_validate_json(
         resp.text,
-        context={"client": bitwarden_client, "parent_id": organisation_id},
+        context=CryptoContext(client=bitwarden_client, parent_id=oid),
     )
 
 
-@dataclasses.dataclass
-class Kdf:
-    Kdf: KdfType
+class Kdf(PermissiveBaseModel):
+    Kdf: int
     KdfIterations: int | None = None
     KdfMemory: int | None = None
     KdfParallelism: int | None = None
 
     @classmethod
-    def from_connect_token(
-        cls, token: "vaultwarden.clients.bitwarden.ConnectToken"
-    ):
-        return cls(
-            token.Kdf,
-            token.KdfIterations,
-            token.KdfMemory,
-            token.KdfParallelism,
+    def argon2id(cls):
+        return cls.model_construct(
+            Kdf=KdfType.Argon2id,
+            KdfMemory=32,
+            KdfIterations=6,
+            KdfParallelism=4,
         )

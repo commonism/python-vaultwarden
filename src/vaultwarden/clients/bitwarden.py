@@ -1,19 +1,24 @@
+import typing
 from typing import Literal
+import uuid
 from uuid import UUID
 
 from httpx import Client, Response
 
+from vaultwarden.models.crypto import CryptoContext
 from vaultwarden.models.exception_models import BitwardenError
 from vaultwarden.models.sync import ConnectToken, SyncData
-from vaultwarden.utils.crypto import make_master_key
 from vaultwarden.utils.logger import log_raise_for_status
+
+if typing.TYPE_CHECKING:
+    from vaultwarden.models.sync import ProfileOrganization
 
 
 class BitwardenAPIClient:
     def __init__(
         self,
         url: str,
-        email: str,
+        email: str | None,
         password: str,
         client_id: str,
         client_secret: str,
@@ -23,7 +28,7 @@ class BitwardenAPIClient:
         # if one of the parameters is None, raise an exception
         if not all([url, password, client_id, client_secret, device_id]):
             raise BitwardenError("All parameters are required")
-        self.email = email
+        self.email: str | None = email
         self.password = password
         self.client_id = client_id
         self.client_secret = client_secret
@@ -53,34 +58,15 @@ class BitwardenAPIClient:
             or self.connect_token.refresh_token is None
         ):
             self._set_connect_token()
-            return
-        headers = {
-            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
-        }
-        payload = {
-            "grant_type": "refresh_token",
-            "refresh_token": self.connect_token.refresh_token,
-        }
-        resp = self._http_client.post(
-            "identity/connect/token", headers=headers, data=payload
-        )
-        self._connect_token = ConnectToken.model_validate_json(resp.text)
+        else:
+            payload = {
+                "grant_type": "refresh_token",
+                "refresh_token": self.connect_token.refresh_token,
+            }
+            self._set_connect_token(payload)
 
-        import vaultwarden.models.bitwarden
-
-        self._connect_token.master_key = make_master_key(
-            password=self.password,
-            salt=self.email,
-            kdf=vaultwarden.models.bitwarden.Kdf.from_connect_token(
-                self._connect_token
-            ),
-        )
-
-    def _set_connect_token(self):
-        headers = {
-            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
-        }
-        payload = {
+    def _set_connect_token(self, refresh: dict | None = None):
+        payload = refresh or {
             "grant_type": "client_credentials",
             "client_secret": f"{self.client_secret}",
             "client_id": f"{self.client_id}",
@@ -90,31 +76,28 @@ class BitwardenAPIClient:
             "deviceIdentifier": f"{self.device_id}",
             "deviceName": "python-vaultwarden",
         }
+        headers = {
+            "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+        }
         resp = self._http_client.post(
             "identity/connect/token", headers=headers, data=payload
         )
-        self._connect_token = ConnectToken.model_validate_json(resp.text)
-
         if self.email is None:
+            access_token = resp.json()["access_token"]
             headers = {
-                "Authorization": f"Bearer {self._connect_token.access_token}",
+                "Authorization": f"Bearer {access_token}",
                 "content-type": "application/json; charset=utf-8",
                 "Accept": "*/*",
             }
-            resp = self._http_client.get(
+            mresp = self._http_client.get(
                 "api/accounts/profile", headers=headers
             )
-            self.email = resp.json()["email"]
+            self.email = mresp.json()["email"]
 
-        import vaultwarden.models.bitwarden
-
-        self._connect_token.master_key = make_master_key(
-            password=self.password,
-            salt=self.email,
-            kdf=vaultwarden.models.bitwarden.Kdf.from_connect_token(
-                self._connect_token
-            ),
+        self._connect_token = ConnectToken.model_validate_json(
+            resp.text, context=CryptoContext(client=self)
         )
+
         return
 
     # login to api
@@ -155,5 +138,46 @@ class BitwardenAPIClient:
     def sync(self, force_refresh: bool = False) -> SyncData:
         if self._sync is None or force_refresh:
             resp = self._api_request("GET", "api/sync")
-            self._sync = SyncData.model_validate_json(resp.text)
+            try:
+                return self._sync_step(resp.json())
+            except Exception:
+                self._sync = None  # the stub looks like an empty vault
+                raise
         return self._sync
+
+    def _sync_step(self, data: dict) -> SyncData:
+        v: dict[str, typing.Any] = {
+            "profile": data.get("profile") or data.get("Profile"),
+            "ciphers": [],
+            "collections": [],
+            "folders": [],
+            "policies": [],
+            "sends": [],
+            "domains": {},
+        }
+        # populate self._sync.Profile
+        self._sync = SyncData.model_validate(
+            v, context=CryptoContext(client=self)
+        )
+        # uses self._sync.Profile
+        self._sync = SyncData.model_validate(
+            data,
+            context=CryptoContext(client=self),
+        )
+        return self._sync
+
+    def select_organizations(
+        self,
+        Id: str | uuid.UUID | None = None,  # noqa: N803
+        Name: str | None = None,  # noqa: N803
+    ) -> typing.Generator["ProfileOrganization", None, None]:
+        assert self._sync and self._sync.Profile
+        if Id is not None:
+            id_ = uuid.UUID(Id) if isinstance(Id, str) else Id
+            for org in self._sync.Profile.Organizations:
+                if org.Id == id_:
+                    yield org
+        elif Name is not None:
+            for org in self._sync.Profile.Organizations:
+                if org.Name == Name:
+                    yield org
