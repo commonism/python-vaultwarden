@@ -9,9 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13"]
         os: [ubuntu-latest]
-        vaultwarden-version: ["1.32.7", "1.33.2", "1.34.3"]
+        vaultwarden-version: ["1.34.3","1.37.5","1.38.0"]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v3
@@ -27,15 +27,15 @@ jobs:
       - name: Run Vaultwarden server
         run: |
           temp_dir=$(mktemp -d)
-          cp ${{ github.workspace }}/tests/fixtures/server/* $temp_dir
-          docker run -d --name vaultwarden -v $temp_dir:/data  --env I_REALLY_WANT_VOLATILE_STORAGE=true --env ADMIN_TOKEN=admin  --restart unless-stopped -p 80:80 vaultwarden/server:${{ matrix.vaultwarden-version }}
+          cp -a ${{ github.workspace }}/tests/fixtures/server/* $temp_dir
+          docker run -d --name vaultwarden -v $temp_dir:/data --env-file tests/dotenv --restart unless-stopped -p 443:443 vaultwarden/server:${{ matrix.vaultwarden-version }}
       - name: Run tests
         run: |
           hatch run +py=${{ matrix.py || matrix.python-version }} test:with-coverage
         env:
-          VAULTWARDEN_URL: "http://127.0.0.1:80"
+          VAULTWARDEN_URL: "https://127.0.0.1:443"
           VAULTWARDEN_ADMIN_TOKEN: "admin"
-          BITWARDEN_URL: "http://127.0.0.1:80"
+          BITWARDEN_URL: "https://127.0.0.1:443"
           BITWARDEN_EMAIL: "test-account@example.com"
           BITWARDEN_PASSWORD: "test-account"
           BITWARDEN_CLIENT_ID: "user.a8be340c-856b-481f-8183-2b7712995da2"
