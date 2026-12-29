@@ -30,7 +30,11 @@ jobs:
           mkdir -p tests/fixtures/server/ssl
           openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj /CN=localhost -addext subjectAltName=IP:127.0.0.1,DNS:localhost -keyout tests/fixtures/server/ssl/server.key -out tests/fixtures/server/ssl/server.crt
           cp -a ${{ github.workspace }}/tests/fixtures/server/* $temp_dir
-          docker run -d --name vaultwarden -v $temp_dir:/data --env-file tests/dotenv --restart unless-stopped -p 443:443 vaultwarden/server:${{ matrix.vaultwarden-version }}
+          docker run -d --name vaultwarden -v $temp_dir:/data --env-file tests/dotenv --restart unless-stopped -p 127.0.0.1::443 vaultwarden/server:${{ matrix.vaultwarden-version }}
+          # random port, takes precedence over tests/dotenv
+          addr=$(docker port vaultwarden 443)
+          echo "VAULTWARDEN_URL=https://$addr" >> "$GITHUB_ENV"
+          echo "BITWARDEN_URL=https://$addr" >> "$GITHUB_ENV"
       - name: Run tests
         run: |
           hatch run +py=${{ matrix.py || matrix.python-version }} test:with-coverage || { docker logs vaultwarden; exit 1; }
